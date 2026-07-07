@@ -19,6 +19,7 @@ void BLDC_Stop(void);
 void BLDC_SetDuty(uint16_t duty_permille);
 void BLDC_Commutate(BLDC_Step_t step);
 void BLDC_NextStep(void);
+void BLDC_OpenLoopTask(void);
 BLDC_Step_t BLDC_GetStep(void);
 
 #endif

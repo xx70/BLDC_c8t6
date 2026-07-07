@@ -89,7 +89,7 @@ int main(void)
   MX_GPIO_Init();
   MX_TIM1_Init();
   /* USER CODE BEGIN 2 */
-  BLDC_Init(200);
+  BLDC_Init(300);
 
   /* USER CODE END 2 */
 
@@ -100,6 +100,7 @@ int main(void)
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
+    BLDC_OpenLoopTask();
   }
   /* USER CODE END 3 */
 }

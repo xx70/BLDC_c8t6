@@ -5,6 +5,10 @@
 #define BLDC_PWM_PERIOD_TICKS  (3600U)
 #define BLDC_LOW_GATE_ON       GPIO_PIN_RESET
 #define BLDC_LOW_GATE_OFF      GPIO_PIN_SET
+#define BLDC_START_STEP_MS     80U
+#define BLDC_MIN_STEP_MS       8U
+#define BLDC_RAMP_STEP_MS      2U
+#define BLDC_RAMP_INTERVAL     12U
 
 typedef enum
 {
@@ -32,6 +36,9 @@ static const BLDC_Commutation_t bldc_table[BLDC_STEP_COUNT] =
 
 static uint16_t bldc_duty_permille = 0U;
 static BLDC_Step_t bldc_step = BLDC_STEP_A_PLUS_B_MINUS;
+static uint32_t bldc_last_step_tick = 0U;
+static uint32_t bldc_step_interval_ms = BLDC_START_STEP_MS;
+static uint16_t bldc_ramp_count = 0U;
 
 static uint32_t BLDC_DutyToCompare(uint16_t duty_permille)
 {
@@ -110,6 +117,10 @@ void BLDC_Init(uint16_t duty_permille)
   BLDC_AllHighOff();
   BLDC_AllLowOff();
 
+  bldc_step_interval_ms = BLDC_START_STEP_MS;
+  bldc_ramp_count = 0U;
+  bldc_last_step_tick = HAL_GetTick();
+
   BLDC_SetDuty(duty_permille);
 
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
@@ -123,6 +134,8 @@ void BLDC_Stop(void)
 {
   BLDC_AllHighOff();
   BLDC_AllLowOff();
+  bldc_step_interval_ms = BLDC_START_STEP_MS;
+  bldc_ramp_count = 0U;
 }
 
 void BLDC_SetDuty(uint16_t duty_permille)
@@ -167,6 +180,34 @@ void BLDC_Commutate(BLDC_Step_t step)
 void BLDC_NextStep(void)
 {
   BLDC_Commutate((BLDC_Step_t)((bldc_step + 1U) % BLDC_STEP_COUNT));
+}
+
+void BLDC_OpenLoopTask(void)
+{
+  uint32_t now = HAL_GetTick();
+
+  /* Open-loop startup test:
+     the motor cannot rotate if BLDC_Commutate() is called only once.
+     This task keeps advancing the six-step table and slowly shortens the
+     commutation interval from 80 ms to 8 ms. Tune these values after the
+     phase sequence and gate levels are confirmed on hardware. */
+  if ((now - bldc_last_step_tick) < bldc_step_interval_ms)
+  {
+    return;
+  }
+
+  bldc_last_step_tick = now;
+  BLDC_NextStep();
+
+  if (bldc_step_interval_ms > BLDC_MIN_STEP_MS)
+  {
+    bldc_ramp_count++;
+    if (bldc_ramp_count >= BLDC_RAMP_INTERVAL)
+    {
+      bldc_ramp_count = 0U;
+      bldc_step_interval_ms -= BLDC_RAMP_STEP_MS;
+    }
+  }
 }
 
 BLDC_Step_t BLDC_GetStep(void)
