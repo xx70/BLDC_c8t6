@@ -3,6 +3,8 @@
 
 #define BLDC_DUTY_MAX_PERMILLE 1000U
 #define BLDC_PWM_PERIOD_TICKS  (3600U)
+#define BLDC_LOW_GATE_ON       GPIO_PIN_RESET
+#define BLDC_LOW_GATE_OFF      GPIO_PIN_SET
 
 typedef enum
 {
@@ -20,12 +22,12 @@ typedef struct
 
 static const BLDC_Commutation_t bldc_table[BLDC_STEP_COUNT] =
 {
-  {BLDC_PHASE_A, BLDC_PHASE_B},
-  {BLDC_PHASE_A, BLDC_PHASE_C},
-  {BLDC_PHASE_B, BLDC_PHASE_C},
-  {BLDC_PHASE_B, BLDC_PHASE_A},
-  {BLDC_PHASE_C, BLDC_PHASE_A},
-  {BLDC_PHASE_C, BLDC_PHASE_B},
+  {BLDC_PHASE_A, BLDC_PHASE_B},  /* A+B-: A+ upper PWM, B- lower GPIO on */
+  {BLDC_PHASE_A, BLDC_PHASE_C},  /* A+C-: A+ upper PWM, C- lower GPIO on */
+  {BLDC_PHASE_B, BLDC_PHASE_C},  /* B+C-: B+ upper PWM, C- lower GPIO on */
+  {BLDC_PHASE_B, BLDC_PHASE_A},  /* B+A-: B+ upper PWM, A- lower GPIO on */
+  {BLDC_PHASE_C, BLDC_PHASE_A},  /* C+A-: C+ upper PWM, A- lower GPIO on */
+  {BLDC_PHASE_C, BLDC_PHASE_B},  /* C+B-: C+ upper PWM, B- lower GPIO on */
 };
 
 static uint16_t bldc_duty_permille = 0U;
@@ -43,6 +45,8 @@ static uint32_t BLDC_DutyToCompare(uint16_t duty_permille)
 
 static void BLDC_AllHighOff(void)
 {
+  /* Upper gates PA8/PA9/PA10 are TIM1 PWM outputs with active-low driver logic.
+     CCR=0 keeps PWM output high for the whole period, so the upper gate is off. */
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 0U);
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0U);
@@ -50,11 +54,15 @@ static void BLDC_AllHighOff(void)
 
 static void BLDC_AllLowOff(void)
 {
-  HAL_GPIO_WritePin(GPIOB, A__Pin | B__Pin | C__Pin, GPIO_PIN_SET);
+  /* Lower gates PB13/PB14/PB15 stay as normal GPIO outputs.
+     Driver logic is inverted: high = off, low = on. */
+  HAL_GPIO_WritePin(GPIOB, A__Pin | B__Pin | C__Pin, BLDC_LOW_GATE_OFF);
 }
 
 static void BLDC_SetHighPhase(BLDC_Phase_t phase, uint32_t compare)
 {
+  /* Only the selected upper phase receives PWM.
+     With TIM1 PWM1 + low polarity, the active part of PWM is low level. */
   switch (phase)
   {
     case BLDC_PHASE_A:
@@ -76,18 +84,20 @@ static void BLDC_SetHighPhase(BLDC_Phase_t phase, uint32_t compare)
 
 static void BLDC_SetLowPhase(BLDC_Phase_t phase)
 {
+  /* Only the selected lower phase is kept on as a GPIO low level.
+     The other two lower phases remain high/off from BLDC_AllLowOff(). */
   switch (phase)
   {
     case BLDC_PHASE_A:
-      HAL_GPIO_WritePin(A__GPIO_Port, A__Pin, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(A__GPIO_Port, A__Pin, BLDC_LOW_GATE_ON);
       break;
 
     case BLDC_PHASE_B:
-      HAL_GPIO_WritePin(B__GPIO_Port, B__Pin, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(B__GPIO_Port, B__Pin, BLDC_LOW_GATE_ON);
       break;
 
     case BLDC_PHASE_C:
-      HAL_GPIO_WritePin(C__GPIO_Port, C__Pin, GPIO_PIN_RESET);
+      HAL_GPIO_WritePin(C__GPIO_Port, C__Pin, BLDC_LOW_GATE_ON);
       break;
 
     default:
@@ -138,6 +148,15 @@ void BLDC_Commutate(BLDC_Step_t step)
   bldc_step = step;
   compare = BLDC_DutyToCompare(bldc_duty_permille);
 
+  /* Six-step commutation rule:
+     1. Turn all three upper PWM phases off: PA8/PA9/PA10 output high.
+     2. Turn all three lower GPIO phases off: PB13/PB14/PB15 output high.
+     3. Keep the requested lower phase on: selected PB pin output low.
+     4. Apply PWM only to the requested upper phase.
+
+     Example A+B-:
+     A+ = PA8 PWM, B- = PB14 low/on.
+     B+, C+, A-, C- all stay high/off because the driver is inverted. */
   BLDC_AllHighOff();
   BLDC_AllLowOff();
 
