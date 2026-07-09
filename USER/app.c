@@ -5,10 +5,7 @@
 #define BLDC_PWM_PERIOD_TICKS  (3600U)
 #define BLDC_LOW_GATE_ON       GPIO_PIN_RESET
 #define BLDC_LOW_GATE_OFF      GPIO_PIN_SET
-#define BLDC_START_STEP_MS     80U
-#define BLDC_MIN_STEP_MS       8U
-#define BLDC_RAMP_STEP_MS      2U
-#define BLDC_RAMP_INTERVAL     12U
+#define BLDC_COMMUTATION_MS    3U
 
 typedef enum
 {
@@ -36,9 +33,7 @@ static const BLDC_Commutation_t bldc_table[BLDC_STEP_COUNT] =
 
 static uint16_t bldc_duty_permille = 0U;
 static BLDC_Step_t bldc_step = BLDC_STEP_A_PLUS_B_MINUS;
-static uint32_t bldc_last_step_tick = 0U;
-static uint32_t bldc_step_interval_ms = BLDC_START_STEP_MS;
-static uint16_t bldc_ramp_count = 0U;
+static volatile uint8_t bldc_tim4_1ms_count = 0U;
 
 static uint32_t BLDC_DutyToCompare(uint16_t duty_permille)
 {
@@ -52,8 +47,8 @@ static uint32_t BLDC_DutyToCompare(uint16_t duty_permille)
 
 static void BLDC_AllHighOff(void)
 {
-  /* Upper gates PA8/PA9/PA10 are TIM1 PWM outputs with active-low driver logic.
-     CCR=0 keeps PWM output high for the whole period, so the upper gate is off. */
+  /* PA8/PA9/PA10 are upper gates driven by TIM1 PWM.
+     Driver logic is inverted, so CCR=0 keeps the output high and off. */
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_1, 0U);
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_2, 0U);
   __HAL_TIM_SET_COMPARE(&htim1, TIM_CHANNEL_3, 0U);
@@ -61,15 +56,14 @@ static void BLDC_AllHighOff(void)
 
 static void BLDC_AllLowOff(void)
 {
-  /* Lower gates PB13/PB14/PB15 stay as normal GPIO outputs.
+  /* PB13/PB14/PB15 are normal GPIO lower gates.
      Driver logic is inverted: high = off, low = on. */
   HAL_GPIO_WritePin(GPIOB, A__Pin | B__Pin | C__Pin, BLDC_LOW_GATE_OFF);
 }
 
 static void BLDC_SetHighPhase(BLDC_Phase_t phase, uint32_t compare)
 {
-  /* Only the selected upper phase receives PWM.
-     With TIM1 PWM1 + low polarity, the active part of PWM is low level. */
+  /* Only the selected upper phase receives PWM. */
   switch (phase)
   {
     case BLDC_PHASE_A:
@@ -91,8 +85,7 @@ static void BLDC_SetHighPhase(BLDC_Phase_t phase, uint32_t compare)
 
 static void BLDC_SetLowPhase(BLDC_Phase_t phase)
 {
-  /* Only the selected lower phase is kept on as a GPIO low level.
-     The other two lower phases remain high/off from BLDC_AllLowOff(). */
+  /* Only the selected lower phase is kept on as a GPIO low level. */
   switch (phase)
   {
     case BLDC_PHASE_A:
@@ -116,17 +109,13 @@ void BLDC_Init(uint16_t duty_permille)
 {
   BLDC_AllHighOff();
   BLDC_AllLowOff();
-
-  bldc_step_interval_ms = BLDC_START_STEP_MS;
-  bldc_ramp_count = 0U;
-  bldc_last_step_tick = HAL_GetTick();
-
-  BLDC_SetDuty(duty_permille);
+  bldc_tim4_1ms_count = 0U;
 
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2);
   HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3);
 
+  BLDC_SetDuty(duty_permille);
   BLDC_Commutate(BLDC_STEP_A_PLUS_B_MINUS);
 }
 
@@ -134,8 +123,7 @@ void BLDC_Stop(void)
 {
   BLDC_AllHighOff();
   BLDC_AllLowOff();
-  bldc_step_interval_ms = BLDC_START_STEP_MS;
-  bldc_ramp_count = 0U;
+  bldc_tim4_1ms_count = 0U;
 }
 
 void BLDC_SetDuty(uint16_t duty_permille)
@@ -161,20 +149,14 @@ void BLDC_Commutate(BLDC_Step_t step)
   bldc_step = step;
   compare = BLDC_DutyToCompare(bldc_duty_permille);
 
-  /* Six-step commutation rule:
-     1. Turn all three upper PWM phases off: PA8/PA9/PA10 output high.
-     2. Turn all three lower GPIO phases off: PB13/PB14/PB15 output high.
-     3. Keep the requested lower phase on: selected PB pin output low.
-     4. Apply PWM only to the requested upper phase.
-
-     Example A+B-:
+  /* Example A+B-:
      A+ = PA8 PWM, B- = PB14 low/on.
-     B+, C+, A-, C- all stay high/off because the driver is inverted. */
+     B+, C+, A-, C- stay high/off because the driver is inverted. */
   BLDC_AllHighOff();
   BLDC_AllLowOff();
 
-  BLDC_SetLowPhase(bldc_table[step].low_phase);
   BLDC_SetHighPhase(bldc_table[step].high_phase, compare);
+  BLDC_SetLowPhase(bldc_table[step].low_phase);
 }
 
 void BLDC_NextStep(void)
@@ -182,31 +164,14 @@ void BLDC_NextStep(void)
   BLDC_Commutate((BLDC_Step_t)((bldc_step + 1U) % BLDC_STEP_COUNT));
 }
 
-void BLDC_OpenLoopTask(void)
+void BLDC_TIM4_1ms_IRQHandler(void)
 {
-  uint32_t now = HAL_GetTick();
+  bldc_tim4_1ms_count++;
 
-  /* Open-loop startup test:
-     the motor cannot rotate if BLDC_Commutate() is called only once.
-     This task keeps advancing the six-step table and slowly shortens the
-     commutation interval from 80 ms to 8 ms. Tune these values after the
-     phase sequence and gate levels are confirmed on hardware. */
-  if ((now - bldc_last_step_tick) < bldc_step_interval_ms)
+  if (bldc_tim4_1ms_count >= BLDC_COMMUTATION_MS)
   {
-    return;
-  }
-
-  bldc_last_step_tick = now;
-  BLDC_NextStep();
-
-  if (bldc_step_interval_ms > BLDC_MIN_STEP_MS)
-  {
-    bldc_ramp_count++;
-    if (bldc_ramp_count >= BLDC_RAMP_INTERVAL)
-    {
-      bldc_ramp_count = 0U;
-      bldc_step_interval_ms -= BLDC_RAMP_STEP_MS;
-    }
+    bldc_tim4_1ms_count = 0U;
+    BLDC_NextStep();
   }
 }
 
